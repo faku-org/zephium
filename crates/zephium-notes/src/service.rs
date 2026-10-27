@@ -40,11 +40,13 @@ enum Command {
         done: NoteDone,
     },
     Touched(ProfileId),
-    Release {
-        profile: ProfileId,
-        done: Box<dyn FnOnce() + Send>,
-    },
+    Wake,
     Stop,
+}
+
+struct Release {
+    profile: ProfileId,
+    done: Box<dyn FnOnce() + Send>,
 }
 
 /// File-system events collected between two turns of the notes thread.
@@ -64,6 +66,7 @@ struct Open {
 
 pub struct NoteService {
     sender: SyncSender<Command>,
+    releases: SyncSender<Release>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -77,12 +80,17 @@ impl NoteService {
     /// `base` is the application data directory.
     pub fn start(base: PathBuf, host: Arc<dyn Host>) -> std::io::Result<Self> {
         let (sender, receiver) = sync_channel(QUEUE);
+        // Lifecycle requests have reserved bounded admission even while a
+        // slow file operation has filled the ordinary call queue.
+        let (releases, release_receiver) =
+            sync_channel(zephium_core::session::MAX_SESSION_PROFILES);
         let own = sender.clone();
         let thread = std::thread::Builder::new()
             .name("zephium-notes".into())
-            .spawn(move || Worker::new(base, host, own).run(receiver))?;
+            .spawn(move || Worker::new(base, host, own).run(receiver, release_receiver))?;
         Ok(Self {
             sender,
+            releases,
             thread: Some(thread),
         })
     }
@@ -113,12 +121,14 @@ impl NoteService {
 
     /// Closes a profile's notes for good in this process, before its data is
     /// erased. Later calls for it fail as unavailable.
-    pub fn release(&self, profile: ProfileId, done: Box<dyn FnOnce() + Send>) {
-        if let Err(error) = self.sender.send(Command::Release { profile, done }) {
-            if let Command::Release { done, .. } = error.0 {
-                done();
-            }
+    pub fn release(&self, profile: ProfileId, done: Box<dyn FnOnce() + Send>) -> bool {
+        if self.releases.try_send(Release { profile, done }).is_err() {
+            return false;
         }
+        // A full call queue already guarantees a wake. The worker drains
+        // lifecycle requests before taking any more ordinary file work.
+        let _ = self.sender.try_send(Command::Wake);
+        true
     }
 }
 
@@ -127,8 +137,8 @@ impl zephium_core::ports::notes::Notes for NoteService {
         NoteService::call(self, profile, call, done);
     }
 
-    fn release(&self, profile: ProfileId, done: Box<dyn FnOnce() + Send>) {
-        NoteService::release(self, profile, done);
+    fn release(&self, profile: ProfileId, done: Box<dyn FnOnce() + Send>) -> bool {
+        NoteService::release(self, profile, done)
     }
 }
 
@@ -186,8 +196,13 @@ impl Worker {
         }
     }
 
-    fn run(mut self, receiver: Receiver<Command>) {
+    fn run(mut self, receiver: Receiver<Command>, releases: Receiver<Release>) {
         loop {
+            while let Ok(Release { profile, done }) = releases.try_recv() {
+                self.open.remove(&profile);
+                self.retired.insert(profile);
+                done();
+            }
             let due = self.open.values().filter_map(|open| open.due).min();
             let command = match due {
                 Some(due) => receiver.recv_timeout(due.saturating_duration_since(Instant::now())),
@@ -205,11 +220,7 @@ impl Worker {
                         open.due.get_or_insert_with(|| Instant::now() + SETTLE);
                     }
                 }
-                Ok(Command::Release { profile, done }) => {
-                    self.open.remove(&profile);
-                    self.retired.insert(profile);
-                    done();
-                }
+                Ok(Command::Wake) => {}
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => self.settle(),
             }
@@ -454,6 +465,95 @@ mod tests {
             NoteResponse::Page { items, .. } => items.into_iter().map(|note| note.title).collect(),
             other => panic!("expected a page, got {other:?}"),
         }
+    }
+
+    struct GatedLegacy {
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        resume: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl Host for GatedLegacy {
+        fn changed(&self, _: NoteChanges) {}
+        fn reveal(&self, _: &Path) {}
+        fn legacy_notes(&self, _: ProfileId) -> Option<Vec<LegacyNote>> {
+            if let Some(entered) = self.entered.lock().unwrap().take() {
+                entered.send(()).unwrap();
+                self.resume.lock().unwrap().recv().unwrap();
+            }
+            Some(Vec::new())
+        }
+        fn retire_legacy_notes(&self, _: ProfileId, _: Vec<String>) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn release_has_reserved_admission_and_queued_or_late_calls_cannot_recreate_erased_notes() {
+        let base = tempfile::tempdir().unwrap();
+        let (entered, blocked) = std::sync::mpsc::channel();
+        let (resume, gate) = std::sync::mpsc::channel();
+        let notes = NoteService::start(
+            base.path().to_path_buf(),
+            Arc::new(GatedLegacy {
+                entered: Mutex::new(Some(entered)),
+                resume: Mutex::new(gate),
+            }),
+        )
+        .unwrap();
+        let blocker = ProfileId::from(1);
+        let victim = ProfileId::from(2);
+        notes.call(blocker, NoteCall::Reveal { id: None }, Box::new(|_| {}));
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (created, response) = std::sync::mpsc::channel();
+        notes.call(
+            victim,
+            NoteCall::Create {
+                request_id: "request-000000000001".into(),
+                markdown: "# Erased secret".into(),
+            },
+            Box::new(move |reply| {
+                let _ = created.send(reply);
+            }),
+        );
+        for _ in 1..QUEUE {
+            notes.call(blocker, NoteCall::Reveal { id: None }, Box::new(|_| {}));
+        }
+        let (released, proof) = std::sync::mpsc::channel();
+        assert!(notes.release(
+            victim,
+            Box::new(move || {
+                released.send(()).unwrap();
+            })
+        ));
+        assert!(
+            proof.try_recv().is_err(),
+            "an active writer must drain first"
+        );
+        resume.send(()).unwrap();
+        proof.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            response.recv_timeout(Duration::from_secs(5)).unwrap(),
+            NoteResponse::Error {
+                error: NoteError::Unavailable
+            }
+        ));
+        let folder = base.path().join("notes").join(victim.to_string());
+        if folder.exists() {
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+        assert!(matches!(
+            call(
+                &notes,
+                victim,
+                NoteCall::Create {
+                    request_id: "request-000000000002".into(),
+                    markdown: "# Late secret".into(),
+                }
+            ),
+            NoteResponse::Error {
+                error: NoteError::Unavailable
+            }
+        ));
+        assert!(!folder.exists());
     }
 
     #[test]
