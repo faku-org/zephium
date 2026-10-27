@@ -34,6 +34,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       pubkey: ${{ steps.version.outputs.pubkey }}
+      signpath: ${{ steps.signpath.outputs.enabled }}
     steps:
       - name: Require release secrets
         env:
@@ -62,6 +63,14 @@ jobs:
         with:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
+      - name: Assess Windows publisher signing configuration
+        id: signpath
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_SIGNER_SUBJECT: ${{ vars.SIGNPATH_SIGNER_SUBJECT }}
+        run: bash scripts/release/signpath_config.sh
+
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version-file: .node-version
@@ -307,6 +316,7 @@ jobs:
     timeout-minutes: 75
     permissions:
       contents: read
+      actions: read
     defaults:
       run:
         shell: bash
@@ -345,10 +355,56 @@ jobs:
           CARGO_PROFILE_RELEASE_STRIP: none
         run: pnpm tauri build --bundles nsis --config "${RELEASE_CONFIG}"
 
-      # Authenticode signing (SignPath) goes here. It changes the installer's
-      # bytes, so it must run before the updater signature is made: sign the
-      # installer, then replace Tauri's .sig with
-      # `pnpm tauri signer sign <signed installer>` before staging.
+      - name: Upload the unsigned setup for SignPath
+        if: needs.gate.outputs.signpath == 'true'
+        id: signpath-unsigned
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: signpath-unsigned-windows-x64
+          path: target/release/bundle/nsis/Zephium_${{ env.VERSION }}_x64-setup.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Sign the Windows setup
+        if: needs.gate.outputs.signpath == 'true'
+        uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3.0
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: zephium
+          signing-policy-slug: release-signing
+          artifact-configuration-slug: windows-nsis
+          github-artifact-id: ${{ steps.signpath-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: ${{ runner.temp }}/signpath-signed
+
+      - name: Verify publisher trust and timestamp before replacing the setup
+        if: needs.gate.outputs.signpath == 'true'
+        shell: pwsh
+        env:
+          SIGNPATH_SIGNER_SUBJECT: ${{ vars.SIGNPATH_SIGNER_SUBJECT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "Zephium_${env:VERSION}_x64-setup.exe"
+          $signed = Join-Path $env:RUNNER_TEMP "signpath-signed/$name"
+          $signature = Get-AuthenticodeSignature -LiteralPath $signed
+          if ($signature.Status -ne 'Valid' -or
+              $signature.SignerCertificate.Subject -cne $env:SIGNPATH_SIGNER_SUBJECT -or
+              $null -eq $signature.TimeStamperCertificate) {
+            throw "Installer publisher, trust chain or timestamp verification failed."
+          }
+          Copy-Item -LiteralPath $signed -Destination "target/release/bundle/nsis/$name" -Force
+
+      # Authenticode changes bytes. Always replace the bundler's signature,
+      # including inactive prerelease drafts, with authenticated version/target metadata.
+      - name: Sign the final Windows bytes for the updater
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: >-
+          cargo run --locked -p xtask -- sign-windows-updater
+          "target/release/bundle/nsis/Zephium_${VERSION}_x64-setup.exe" "${VERSION}"
 
       - name: Stage release assets
         run: |
@@ -384,6 +440,7 @@ jobs:
     env:
       VERSION: ${{ needs.gate.outputs.version }}
       UPDATER_PUBKEY: ${{ needs.gate.outputs.pubkey }}
+      SIGNPATH_ENABLED: ${{ needs.gate.outputs.signpath }}
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -455,13 +512,17 @@ jobs:
             fi
             gh release delete "${TAG}" --repo "${GITHUB_REPOSITORY}" --yes
           fi
+          windows_signing="The Windows installer is unsigned while SignPath certificate setup is pending. SmartScreen may ask for confirmation."
+          if [[ "${SIGNPATH_ENABLED}" == true ]]; then
+            windows_signing="The Windows installer carries a verified Authenticode publisher signature and timestamp. SmartScreen reputation checks still apply."
+          fi
           cat > "${RUNNER_TEMP}/notes.md" <<EOF
           Download Zephium ${VERSION}:
 
           - macOS (Apple Silicon): [Zephium-macOS-arm64.dmg](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Zephium-macOS-arm64.dmg)
           - Windows (x64): [Zephium-Windows-x64-setup.exe](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Zephium-Windows-x64-setup.exe)
 
-          Installed copies update themselves. The Windows installer is not yet Authenticode-signed, so SmartScreen may ask for confirmation.
+          Installed copies update themselves. ${windows_signing}
 
           Verify a download with \`SHA256SUMS\` or \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`.
           EOF

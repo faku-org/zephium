@@ -134,11 +134,47 @@ Download them for any release you need to symbolicate later.
 
 ## Windows signing
 
-The Windows installer is not Authenticode-signed yet, so SmartScreen warns on
-first run. When SignPath is added, signing goes in the marked spot in the
-Windows job and must come **before** the updater signature: Authenticode
-changes the installer's bytes, so sign it first, then replace Tauri's `.sig`
-by running `pnpm tauri signer sign` over the signed file.
+SignPath integration is **inactive** until the accepted project's certificate is
+issued and the owner completes the setup below. No signing request is sent while
+all three configuration values are absent. Partial configuration fails the release;
+drafts remain explicitly labelled unsigned
+while setup is pending. No secret belongs in an untrusted PR job.
+
+The owner creates these exact SignPath resources:
+
+- Project slug **`zephium`**, linked to the public
+  `zephium-browser/Zephium` repository and GitHub.com Trusted Build System.
+- Signing policy **`release-signing`**, using the issued production certificate,
+  approved release submitters and human approval, restricted to this repository's
+  `.github/workflows/release.yml`, protected `v*` tags and GitHub-hosted runners.
+- Artifact configuration **`windows-nsis`**: a ZIP root (the upload-artifact
+  envelope) containing exactly one PE `Zephium_*_x64-setup.exe`, with
+  Authenticode signing and timestamping. NSIS is treated as a PE file; this signs
+  the downloaded setup, and does not claim signatures on its embedded payload.
+- Install the SignPath GitHub App and grant this repository access as required
+  by SignPath's origin verification policy.
+
+Then add repository Actions secrets **`SIGNPATH_API_TOKEN`** (a submitter token
+restricted to the project/policy) and **`SIGNPATH_ORGANIZATION_ID`** (the UUID
+from the dashboard), plus Actions variable **`SIGNPATH_SIGNER_SUBJECT`** with
+the issued certificate's complete, exact X.500 Subject. Do not guess the subject
+from the product name or activate using a test certificate. The existing updater
+key secrets are still required independently.
+
+The Windows job uploads `signpath-unsigned-windows-x64`, waits for approval,
+verifies `Get-AuthenticodeSignature` is `Valid`, checks the exact subject and a
+timestamp, then replaces the setup. Only afterwards does
+`cargo run --locked -p xtask -- sign-windows-updater <setup> <version>` regenerate
+and verify the updater signature over the final bytes. Signing failures never
+fall back to unsigned assets. The action is pinned to verified v3.0 commit
+`f6d04783b4569d051e0c80105fe66e82819d0092`.
+
+Before the first signed public release, qualify the exact downloaded setup on
+a clean Windows device: expected publisher, trust chain, timestamp, final hash,
+installation, updater signature and provenance. The accepted project and pending
+certificate alone do not establish those results. Follow the
+[SignPath GitHub integration](https://docs.signpath.io/trusted-build-systems/github)
+and [artifact reference](https://docs.signpath.io/artifact-configuration/reference).
 
 Until then, SmartScreen judges each installer by its own download reputation.
 After publishing, submit `Zephium-Windows-x64-setup.exe` at
