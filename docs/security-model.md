@@ -1255,9 +1255,12 @@ These inherited properties must not be overstated:
 
 ### Windows / WebView2
 
-- Browser extensions remain disabled in every ordinary WebView2 environment.
+- Ordinary startup restores authenticated extension cohorts for persistent
+  profiles through the managed extension lifecycle. Profiles without an admitted
+  cohort remain extension-disabled;
+  private and agent environments do not inherit ordinary extensions.
   A direct `browser_extensions_enabled(true)` request and every unmanaged
-  extension path fail before COM/HWND construction. The only enabled path is
+  extension path fail before COM/HWND construction. The enabled path is
   an engine-owned Wry startup gate invoked after exact controller retention but
   before WebView initialization or initial navigation. It pointer-attests the
   controller environment through canonical `IUnknown` identity, the exact UDF,
