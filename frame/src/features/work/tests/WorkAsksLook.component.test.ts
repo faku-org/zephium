@@ -52,8 +52,7 @@ const noop = {
   chooseFolder: async () => null,
 };
 
-test("every ask, open and decided, on the canvas and in the island, in both themes", async () => {
-  await page.viewport(1500, 900);
+function askRows() {
   const execution = f.runWith([
     f.slackTask,
     f.slackEntry,
@@ -92,24 +91,29 @@ test("every ask, open and decided, on the canvas and in the island, in both them
     }),
   ]);
   const asks = asksOf(execution, [f.tripPage], [f.notionWall]);
-  const rows = asks.map((ask) => ({ name: `${ask.kind}-${ask.step}`, ask }));
-  const screen = await render(AsksSheet, { rows, actions: noop });
-  const sheet = screen.container.querySelector<HTMLElement>(".sheet")!;
-  await settle(1500);
-  for (const theme of ["dark", "light"]) {
-    document.documentElement.dataset.theme = theme;
-    await settle();
-    for (const row of sheet.querySelectorAll<HTMLElement>(".row")) {
-      row.scrollIntoView({ block: "start" });
-      await settle(120);
-      await page
-        .elementLocator(row)
-        .screenshot({ path: `${shots}/${row.dataset.name}-${theme}.png` });
-    }
+  return asks.map((ask) => ({ name: `${ask.kind}-${ask.step}`, ask }));
+}
+
+// Each retained image has its own test budget. One loop of all rows in both
+// themes exceeded 15 seconds on CI and cancelled screenshot work mid-frame.
+for (const theme of ["dark", "light"]) {
+  for (const row of askRows()) {
+    test(`${row.name}, on the canvas and in the island, ${theme}`, async () => {
+      await page.viewport(1500, 900);
+      document.documentElement.dataset.theme = theme;
+      const screen = await render(AsksSheet, { rows: [row], actions: noop });
+      try {
+        const element = screen.container.querySelector<HTMLElement>(".row")!;
+        await page
+          .elementLocator(element)
+          .screenshot({ path: `${shots}/${row.name}-${theme}.png` });
+      } finally {
+        document.documentElement.dataset.theme = "dark";
+        await screen.unmount();
+      }
+    });
   }
-  document.documentElement.dataset.theme = "dark";
-  await screen.unmount();
-});
+}
 
 test("what a run remembered, on the canvas with Undo, in both themes", async () => {
   await page.viewport(700, 200);
