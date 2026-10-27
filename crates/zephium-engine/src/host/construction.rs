@@ -1447,6 +1447,7 @@ impl EngineHost {
             }
             if let Some(startup) = extension_startup {
                 builder = builder.with_browser_extension_startup_gate(move |environment, core| {
+                    crate::reputation::configure(core)?;
                     startup.authenticate(environment, core)
                 });
             }
@@ -2801,6 +2802,7 @@ impl EngineHost {
             };
             if let Some(startup) = startup {
                 builder.with_browser_extension_startup_gate(move |environment, core| {
+                    crate::reputation::configure(core)?;
                     startup.authenticate(environment, core)
                 })
             } else {
